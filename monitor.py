@@ -13,6 +13,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+import hmac
+import base64
+import struct
+import hashlib
+
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -52,6 +57,7 @@ def enmascara(texto):
         texto = rx.sub(sust, texto)
     # valores ya cargados (desde *_FILE o del entorno); se buscan en tiempo de ejecucion
     for secreto in (globals().get("WL_PASS"), globals().get("TG_BOT_TOKEN"),
+                    globals().get("TOTP_SECRET"),
                     os.getenv("WL_PASS"), os.getenv("TG_BOT_TOKEN")):
         if secreto and len(secreto) >= 6:
             texto = texto.replace(secreto, "<oculto>")
@@ -77,6 +83,12 @@ def err_txt(e):
 # el monitor llevaba días leyendo la portada creyendo que era el muro del aula.
 WL_USER = env_or_file("WL_USER")
 WL_PASS = env_or_file("WL_PASS")
+# 25-nov-2026: el portal exige verificación en dos pasos (TOTP, 6 dígitos, 30 s, SHA1).
+# GUARDERIA_TOTP=1 activa el paso; el secreto (Base32) llega por Docker secret
+# (GUARDERIA_TOTP_SECRET_FILE). Ni el secreto ni los códigos van nunca al log.
+TOTP_ENABLED = os.getenv("GUARDERIA_TOTP", "0").strip() == "1"
+TOTP_SECRET = env_or_file("GUARDERIA_TOTP_SECRET").replace(" ", "").upper()
+COOKIES_FILE = Path(os.getenv("WL_COOKIES_FILE", "/data/cookies.json"))
 # Portal de familias de Workandlife. Es el mismo para todos los centros;
 # se deja configurable por si algún centro usa otro punto de entrada.
 WL_LOGIN_URL = os.getenv("WL_LOGIN_URL", "https://comunidaddefamilias.com").rstrip("/")
@@ -598,6 +610,11 @@ def get_session():
     global _session
     if _session:
         return _session
+    if not globals().get("_cookies_probadas"):
+        globals()["_cookies_probadas"] = True   # solo al arrancar
+        _session = cargar_cookies()
+        if _session:
+            return _session
     return do_login()
 
 
@@ -624,6 +641,118 @@ def extract_login_token(page_html):
         if m and m.group(1).strip():
             return m.group(1).strip()
     return None
+
+
+def totp_code(secret_b32, t=None):
+    """Código TOTP RFC 6238 (SHA1, 6 dígitos, paso 30 s) para el instante t."""
+    key = base64.b32decode(secret_b32 + "=" * (-len(secret_b32) % 8))
+    counter = int((time.time() if t is None else t) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+_totp_last_counter = 0   # el portal NO acepta dos veces el mismo código (medido 25-nov)
+
+
+def _en_2fa(resp):
+    """True si la respuesta es una pantalla de verificación en dos pasos (alta o código)."""
+    return "/doblefactor/" in (getattr(resp, "url", "") or "").lower()
+
+
+def _form_verificar(page_html):
+    """(action, datos) del formulario de verificar.php, o (None, None)."""
+    soup = BeautifulSoup(page_html or "", "html.parser")
+    form = soup.find("form", action=re.compile(r"verificar\.php", re.I))
+    if form is None:
+        return None, None
+    datos = {i["name"]: i.get("value", "") for i in form.find_all("input") if i.get("name")}
+    return form["action"], datos
+
+
+def paso_2fa(s, r):
+    """Completa la verificación en dos pasos. Devuelve la respuesta final o None.
+    Sin casilla de 'recordar dispositivo' (medido 25-nov): se pide en CADA login.
+    Hasta 3 intentos, cada uno con el código de una ventana de 30 s nueva."""
+    global _totp_last_counter
+    if "alta.php" in r.url.lower():
+        log.error("Login: el portal muestra el ALTA de la verificación en dos pasos")
+        alert_once("login-2fa-alta", "⚠️ Login Workandlife: el portal pide dar de ALTA la "
+                   "verificación en dos pasos. Hay que hacerla a mano.", cooldown_min=360)
+        return None
+    if not TOTP_ENABLED or not TOTP_SECRET:
+        log.error("Login: el portal pide código de verificación y GUARDERIA_TOTP está apagado "
+                  "o falta el secreto")
+        alert_once("login-2fa-off", "⚠️ Login Workandlife: el portal pide código de 2 pasos "
+                   "y el monitor no tiene TOTP activo (GUARDERIA_TOTP / secreto).", cooldown_min=360)
+        return None
+    for intento in (1, 2, 3):
+        action, datos = _form_verificar(r.text)
+        if not action:
+            log.error("Login 2FA: no encuentro el formulario de verificar.php")
+            alert_once("login-2fa-form", "⚠️ Login Workandlife: la pantalla de verificación en "
+                       "dos pasos ha cambiado. Hay que revisar paso_2fa().", cooldown_min=360)
+            return None
+        ahora = time.time()
+        counter = int(ahora // 30)
+        resto = 30 - ahora % 30
+        # nunca reutilizar un código ya enviado ni mandar uno a punto de caducar
+        if counter <= _totp_last_counter or resto < 4:
+            espera = resto + 1 if counter >= _totp_last_counter else 1
+            log.info(f"Login 2FA: espero {int(espera)} s a la siguiente ventana del código")
+            time.sleep(espera)
+            ahora = time.time()
+            counter = int(ahora // 30)
+        datos["codigo"] = totp_code(TOTP_SECRET, ahora)
+        _totp_last_counter = counter
+        r = s.post(urljoin(r.url, action), data=datos, timeout=15)
+        if not _en_2fa(r) and "/logout.php" in r.text:
+            log.info(f"Login 2FA: código aceptado (intento {intento})")
+            return r
+        log.warning(f"Login 2FA: código rechazado (intento {intento}); pruebo con la siguiente ventana")
+    log.error("Login 2FA: 3 códigos rechazados (¿reloj desfasado? mirar NTP del host)")
+    alert_once("login-2fa-fail", "⚠️ Login Workandlife: la verificación en dos pasos rechaza "
+               "los códigos. Revisa la hora (NTP) y el secreto TOTP.", cooldown_min=360)
+    return None
+
+
+def guardar_cookies(s):
+    """Persiste el cookie jar (0600) para reutilizar la sesión tras un reinicio y no
+    pedir otro código. No hay cookie de 'dispositivo recordado' (25-nov): solo sesión."""
+    try:
+        COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = COOKIES_FILE.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"origin": PORTAL_ORIGIN,
+                       "cookies": [{"name": c.name, "value": c.value, "domain": c.domain,
+                                    "path": c.path, "secure": c.secure, "expires": c.expires}
+                                   for c in s.cookies]}, fh)
+        tmp.replace(COOKIES_FILE)
+    except Exception as e:
+        log.warning(f"No pude guardar las cookies: {type(e).__name__}")
+
+
+def cargar_cookies():
+    """Sesión con las cookies guardadas, o None. Se valida con el primer GET (get_authed)."""
+    global PORTAL_ORIGIN
+    try:
+        with open(COOKIES_FILE) as fh:
+            d = json.load(fh)
+        if not d.get("origin") or not d.get("cookies"):
+            return None
+        s = requests.Session()
+        for c in d["cookies"]:
+            s.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"],
+                          secure=c.get("secure", False), expires=c.get("expires"))
+        PORTAL_ORIGIN = d["origin"]
+        log.info("Sesión del portal recuperada de disco (sin login nuevo)")
+        return s
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        log.warning(f"Cookies guardadas ilegibles: {type(e).__name__}")
+        return None
 
 
 def do_login():
@@ -656,6 +785,12 @@ def do_login():
             alert_once("login-creds", "⚠️ Login Workandlife fallido. Revisa usuario/contraseña.", cooldown_min=360)
             return None
 
+        # 25-nov-2026: verificación en dos pasos (TOTP) tras usuario/contraseña
+        if _en_2fa(r):
+            r = paso_2fa(s, r)
+            if r is None:
+                return None
+
         # El portal redirige al subdominio del centro: de ahí sale el origen,
         # así no hay que configurarlo (ni deducirlo troceando una URL del .env).
         global PORTAL_ORIGIN
@@ -666,6 +801,7 @@ def do_login():
 
         log.info(f"Login OK (centro: {PORTAL_ORIGIN})")
         _session = s
+        guardar_cookies(s)
         return s
     except Exception as e:
         log.error(f"Login error: {err_txt(e)}")
@@ -682,7 +818,9 @@ def _looks_logged_in(resp):
     """Marcador de sesión viva. Se usa el enlace de logout, que solo aparece
     autenticado: el marcador anterior era 'user-post', pero un aula recién
     creada no tiene ninguna publicación y provocaba un re-login en cada ciclo."""
-    return "/logout.php" in resp.text
+    # 25-nov-2026: la pantalla de verificación en dos pasos TAMBIÉN tiene /logout.php
+    # («Cancelar y volver»): no cuenta como dentro si la URL es de /DobleFactor/.
+    return "/logout.php" in resp.text and not _en_2fa(resp)
 
 
 def get_authed(url, timeout=30):
